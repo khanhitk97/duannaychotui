@@ -14,6 +14,7 @@ jobs:
           xcrun -sdk iphoneos clang -arch arm64 -dynamiclib \
             -miphoneos-version-min=15.0 \
             -framework Foundation \
+            -framework CoreGraphics \
             dylib_src/SpingHelper.m \
             -o dist/SpingHelper.dylib
           file dist/SpingHelper.dylib
