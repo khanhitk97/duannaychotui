@@ -1,0 +1,23 @@
+name: Build SpingHelper Dylib
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile arm64 dylib
+        run: |
+          mkdir -p dist
+          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib \
+            -miphoneos-version-min=15.0 \
+            -framework Foundation \
+            dylib_src/SpingHelper.m \
+            -o dist/SpingHelper.dylib
+          file dist/SpingHelper.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpingHelper-dylib
+          path: dist/SpingHelper.dylib
