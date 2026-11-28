@@ -6,8 +6,7 @@
 @property (nonatomic, copy) NSString *cfgPath;
 @property (nonatomic, strong) UILabel *hudLabel;
 @property (nonatomic, strong) NSTimer *hudTimer;
-@property (nonatomic, assign) NSTimeInterval simBaseTs;
-@property (nonatomic, strong) NSArray<NSDictionary *> *sampleOrders;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *firstSeenTsByOrder;
 @property (nonatomic, strong) NSMutableArray<UILabel *> *badgePool;
 - (void)attachToWindows;
 - (void)handleLongPress:(UILongPressGestureRecognizer *)gr;
@@ -32,14 +31,8 @@ static SpingMenuController *sharedMenuController(void) {
         NSString *docDir = paths.firstObject ?: NSTemporaryDirectory();
         _cfgPath = [docDir stringByAppendingPathComponent:@"sping_helper_cfg.json"];
         _badgePool = [NSMutableArray array];
+        _firstSeenTsByOrder = [NSMutableDictionary dictionary];
         [self loadConfig];
-
-        _simBaseTs = [[NSDate date] timeIntervalSince1970] - 3.0;
-        _sampleOrders = @[
-            @{@"kind": @"FOOD", @"id": @"301", @"money": @38000, @"km": @1.6, @"offset": @0.0},
-            @{@"kind": @"TRANSPORT", @"id": @"302", @"money": @52000, @"km": @2.9, @"offset": @2.0},
-            @{@"kind": @"DELIVERY", @"id": @"303", @"money": @29000, @"km": @6.4, @"offset": @5.0}
-        ];
 
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(attachToWindows)
@@ -128,43 +121,70 @@ static SpingMenuController *sharedMenuController(void) {
     [win bringSubviewToFront:_hudLabel];
 }
 
-- (void)collectLabelsInView:(UIView *)view into:(NSMutableArray<UILabel *> *)outLabels depth:(NSInteger)depth {
-    if (!view || view.hidden || view.alpha <= 0.01 || depth > 28) return;
-    if (view == _hudLabel || [_badgePool containsObject:(UILabel *)view]) return;
+- (NSString *)textFromView:(UIView *)view {
     if ([view isKindOfClass:[UILabel class]]) {
-        UILabel *lbl = (UILabel *)view;
-        if (lbl.text.length > 0 && !CGRectIsEmpty(lbl.bounds)) {
-            [outLabels addObject:lbl];
-        }
+        NSString *t = ((UILabel *)view).text;
+        if (t.length > 0) return t;
+    }
+    NSString *acc = view.accessibilityLabel;
+    if (acc.length > 0) return acc;
+    return nil;
+}
+
+- (void)collectTextViewsIn:(UIView *)view into:(NSMutableArray<UIView *> *)outViews depth:(NSInteger)depth {
+    if (!view || view.hidden || view.alpha <= 0.01 || depth > 32) return;
+    if (view == _hudLabel || [_badgePool containsObject:(UILabel *)view]) return;
+    NSString *txt = [self textFromView:view];
+    if (txt.length > 0 && !CGRectIsEmpty(view.bounds)) {
+        [outViews addObject:view];
     }
     for (UIView *sub in view.subviews) {
-        [self collectLabelsInView:sub into:outLabels depth:depth + 1];
+        [self collectTextViewsIn:sub into:outViews depth:depth + 1];
     }
 }
 
-- (BOOL)isOrderMarkerText:(NSString *)text {
-    if (!text.length) return NO;
-    NSString *lower = [text lowercaseString];
-    if ([text hasPrefix:@"#OD"] || [text containsString:@"Đơn hàng #"]) return YES;
-    if ([lower containsString:@"km"] && ([lower containsString:@"phút"] || [lower containsString:@"lấy hàng"] || text.length <= 20)) return YES;
-    if ([lower containsString:@"lấy hàng tại:"]) return YES;
-    return NO;
+- (NSString *)extractOrderCodeFromText:(NSString *)text {
+    if (!text.length) return nil;
+    NSRange r = [text rangeOfString:@"#OD[A-Za-z0-9]+" options:NSRegularExpressionSearch];
+    if (r.location != NSNotFound) {
+        return [text substringWithRange:r];
+    }
+    if ([text containsString:@"Lấy hàng tại:"]) {
+        return @"ORDER_PICKUP";
+    }
+    return nil;
 }
 
-- (UIView *)findOrderCardForLabel:(UILabel *)lbl inWindow:(UIWindow *)win {
-    UIView *cur = lbl.superview;
+- (UIView *)findOrderCardForView:(UIView *)leaf inWindow:(UIWindow *)win {
+    UIView *cur = leaf.superview;
     UIView *best = nil;
-    for (int i = 0; i < 8 && cur && cur != win; i++) {
+    for (int i = 0; i < 10 && cur && cur != win; i++) {
         CGRect rectInWin = [cur convertRect:cur.bounds toView:win];
         CGFloat h = CGRectGetHeight(rectInWin);
         CGFloat w = CGRectGetWidth(rectInWin);
-        if (w >= 180.0 && h >= 55.0 && h <= 240.0) {
+        if (w >= 220.0 && h >= 70.0 && h <= 260.0) {
             best = cur;
             break;
         }
         cur = cur.superview;
     }
-    return best ?: lbl;
+    return best ?: leaf;
+}
+
+- (UIView *)findOrderCodeAnchorViewForCard:(UIView *)card inWindow:(UIWindow *)win fallback:(UIView *)fallback {
+    NSMutableArray<UIView *> *innerViews = [NSMutableArray array];
+    [self collectTextViewsIn:card into:innerViews depth:0];
+    for (UIView *v in innerViews) {
+        NSString *txt = [self textFromView:v];
+        if ([txt rangeOfString:@"#OD[A-Za-z0-9]+" options:NSRegularExpressionSearch].location != NSNotFound ||
+            [txt containsString:@"Đơn hàng #"]) {
+            CGRect r = [v convertRect:v.bounds toView:win];
+            if (!CGRectIsEmpty(r)) {
+                return v;
+            }
+        }
+    }
+    return fallback;
 }
 
 - (void)hideAllBadges {
@@ -175,12 +195,12 @@ static SpingMenuController *sharedMenuController(void) {
 
 - (UILabel *)badgeAtIndex:(NSInteger)idx onWindow:(UIWindow *)win {
     while ((NSInteger)_badgePool.count <= idx) {
-        UILabel *b = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 126, 22)];
+        UILabel *b = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 108, 20)];
         b.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
         b.textAlignment = NSTextAlignmentCenter;
         b.textColor = [UIColor whiteColor];
-        b.backgroundColor = [UIColor colorWithRed:0.85 green:0.22 blue:0.05 alpha:0.94];
-        b.layer.cornerRadius = 6.0;
+        b.backgroundColor = [UIColor colorWithRed:0.88 green:0.24 blue:0.04 alpha:0.95];
+        b.layer.cornerRadius = 5.0;
         b.layer.masksToBounds = YES;
         b.userInteractionEnabled = NO;
         [_badgePool addObject:b];
@@ -195,57 +215,62 @@ static SpingMenuController *sharedMenuController(void) {
     return b;
 }
 
-- (void)syncOrderBadgesOnWindow:(UIWindow *)win
-                  sortedOrders:(NSArray<NSDictionary *> *)sorted
-                       queueOn:(BOOL)queueOn
-                      delaySec:(double)delaySec
-                           now:(NSTimeInterval)now {
-    if (!win || !queueOn) {
-        [self hideAllBadges];
-        return;
-    }
+- (NSArray<NSDictionary *> *)detectVisibleOrderCardsOnWindow:(UIWindow *)win now:(NSTimeInterval)now {
+    NSMutableArray<UIView *> *textViews = [NSMutableArray array];
+    [self collectTextViewsIn:win into:textViews depth:0];
 
-    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
-    [self collectLabelsInView:win into:labels depth:0];
+    NSMutableArray<NSDictionary *> *detected = [NSMutableArray array];
+    NSMutableArray<UIView *> *seenCards = [NSMutableArray array];
 
-    NSMutableArray<UIView *> *matchedCards = [NSMutableArray array];
-    for (UILabel *lbl in labels) {
-        if ([self isOrderMarkerText:lbl.text]) {
-            UIView *card = [self findOrderCardForLabel:lbl inWindow:win];
-            if (card && ![matchedCards containsObject:card]) {
-                CGRect r = [card convertRect:card.bounds toView:win];
-                if (CGRectIntersectsRect(r, win.bounds) && r.origin.y >= 150.0) {
-                    [matchedCards addObject:card];
-                }
-            }
+    for (UIView *tv in textViews) {
+        NSString *txt = [self textFromView:tv];
+        NSString *code = [self extractOrderCodeFromText:txt];
+        if (!code) continue;
+
+        UIView *card = [self findOrderCardForView:tv inWindow:win];
+        if (!card || [seenCards containsObject:card]) continue;
+
+        CGRect cardRect = [card convertRect:card.bounds toView:win];
+        if (!CGRectIntersectsRect(cardRect, win.bounds) || cardRect.origin.y < 140.0) continue;
+
+        UIView *codeAnchor = [self findOrderCodeAnchorViewForCard:card inWindow:win fallback:tv];
+        CGRect anchorRect = [codeAnchor convertRect:codeAnchor.bounds toView:win];
+
+        [seenCards addObject:card];
+        NSString *key = [code isEqualToString:@"ORDER_PICKUP"]
+            ? [NSString stringWithFormat:@"CARD_%.0f", cardRect.origin.y]
+            : code;
+
+        NSNumber *seenTs = _firstSeenTsByOrder[key];
+        if (!seenTs) {
+            seenTs = @(now);
+            _firstSeenTsByOrder[key] = seenTs;
         }
+
+        [detected addObject:@{
+            @"card": card,
+            @"cardRect": [NSValue valueWithCGRect:cardRect],
+            @"anchorRect": [NSValue valueWithCGRect:anchorRect],
+            @"code": code,
+            @"key": key,
+            @"firstSeen": seenTs,
+            @"y": @(cardRect.origin.y)
+        }];
     }
 
-    [matchedCards sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
-        CGFloat ya = [a convertRect:a.bounds toView:win].origin.y;
-        CGFloat yb = [b convertRect:b.bounds toView:win].origin.y;
+    [detected sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double ta = [a[@"firstSeen"] doubleValue];
+        double tb = [b[@"firstSeen"] doubleValue];
+        if (ta < tb) return NSOrderedAscending;
+        if (ta > tb) return NSOrderedDescending;
+        double ya = [a[@"y"] doubleValue];
+        double yb = [b[@"y"] doubleValue];
         if (ya < yb) return NSOrderedAscending;
         if (ya > yb) return NSOrderedDescending;
         return NSOrderedSame;
     }];
 
-    NSInteger count = MIN((NSInteger)matchedCards.count, (NSInteger)sorted.count);
-    for (NSInteger i = 0; i < count; i++) {
-        UIView *card = matchedCards[i];
-        NSDictionary *item = sorted[i];
-        CGRect r = [card convertRect:card.bounds toView:win];
-        double createdTs = _simBaseTs + [item[@"offset"] doubleValue];
-        double rem = MAX(0.0, delaySec - (now - createdTs));
-        NSString *cdText = rem <= 0.0 ? @"READY" : [NSString stringWithFormat:@"%.1fs", rem];
-
-        UILabel *badge = [self badgeAtIndex:i onWindow:win];
-        badge.text = [NSString stringWithFormat:@"#%02ld %@ • %@", (long)(i + 1), item[@"kind"], cdText];
-        badge.frame = CGRectMake(CGRectGetMaxX(r) - 134.0, CGRectGetMinY(r) + 6.0, 126.0, 20.0);
-    }
-
-    for (NSInteger j = count; j < (NSInteger)_badgePool.count; j++) {
-        _badgePool[j].hidden = YES;
-    }
+    return detected;
 }
 
 - (void)refreshHud {
@@ -260,40 +285,58 @@ static SpingMenuController *sharedMenuController(void) {
         double swipeTh = [self->_cfg[@"swipe_threshold"] doubleValue];
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
 
-        NSArray<NSDictionary *> *sorted = [self->_sampleOrders sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-            double ta = self->_simBaseTs + [a[@"offset"] doubleValue];
-            double tb = self->_simBaseTs + [b[@"offset"] doubleValue];
-            if (ta < tb) return NSOrderedAscending;
-            if (ta > tb) return NSOrderedDescending;
-            return NSOrderedSame;
-        }];
+        NSArray<NSDictionary *> *cards = [self detectVisibleOrderCardsOnWindow:win now:now];
 
-        NSMutableArray<NSString *> *parts = [NSMutableArray array];
-        NSInteger limit = queueOn ? MIN((NSInteger)2, (NSInteger)sorted.count) : MIN((NSInteger)1, (NSInteger)sorted.count);
-        for (NSInteger i = 0; i < limit; i++) {
-            NSDictionary *item = sorted[i];
-            double createdTs = self->_simBaseTs + [item[@"offset"] doubleValue];
-            double rem = MAX(0.0, delaySec - (now - createdTs));
+        if (!queueOn || cards.count == 0) {
+            [self hideAllBadges];
+        } else {
+            for (NSInteger i = 0; i < (NSInteger)cards.count; i++) {
+                NSDictionary *entry = cards[i];
+                CGRect cardRect = [entry[@"cardRect"] CGRectValue];
+                CGRect anchorRect = [entry[@"anchorRect"] CGRectValue];
+                double seenTs = [entry[@"firstSeen"] doubleValue];
+                double rem = MAX(0.0, delaySec - (now - seenTs));
+                NSString *cdText = rem <= 0.0 ? @"READY" : [NSString stringWithFormat:@"%.1fs", rem];
+
+                UILabel *badge = [self badgeAtIndex:i onWindow:win];
+                badge.text = [NSString stringWithFormat:@"#%02ld • %@", (long)(i + 1), cdText];
+
+                CGFloat badgeW = 104.0;
+                CGFloat badgeH = 20.0;
+                CGFloat desiredX = CGRectGetMaxX(anchorRect) + 6.0;
+                CGFloat maxAllowedX = CGRectGetMaxX(cardRect) - badgeW - 8.0;
+                CGFloat badgeX = MIN(desiredX, maxAllowedX);
+                badgeX = MAX(CGRectGetMinX(cardRect) + 8.0, badgeX);
+
+                CGFloat badgeY = CGRectGetMidY(anchorRect) - (badgeH * 0.5);
+                badgeY = MAX(CGRectGetMinY(cardRect) + 6.0, badgeY);
+
+                badge.frame = CGRectMake(badgeX, badgeY, badgeW, badgeH);
+            }
+            for (NSInteger j = (NSInteger)cards.count; j < (NSInteger)self->_badgePool.count; j++) {
+                self->_badgePool[j].hidden = YES;
+            }
+        }
+
+        NSMutableArray<NSString *> *summary = [NSMutableArray array];
+        for (NSInteger i = 0; i < (NSInteger)cards.count; i++) {
+            NSDictionary *entry = cards[i];
+            double seenTs = [entry[@"firstSeen"] doubleValue];
+            double rem = MAX(0.0, delaySec - (now - seenTs));
             NSString *cdText = rem <= 0.0 ? @"READY" : [NSString stringWithFormat:@"%.1fs", rem];
-            NSString *seqLabel = queueOn ? [NSString stringWithFormat:@"#%02ld", (long)(i + 1)] : @"#01";
-            [parts addObject:[NSString stringWithFormat:@"%@ %@ %.1fkm [%@]", seqLabel, item[@"kind"], [item[@"km"] doubleValue], cdText]];
+            [summary addObject:[NSString stringWithFormat:@"#%02ld %@ [%@]", (long)(i + 1), entry[@"code"], cdText]];
         }
 
         NSString *line1 = [NSString stringWithFormat:@" LOCK:%@ | Đếm:%.1fs | Vuốt:%.2f | BUSY/FREE:OK",
                            lockOn ? @"ON" : @"OFF", delaySec, swipeTh];
-        NSString *line2 = [NSString stringWithFormat:@" Hàng đợi(%@): %@",
-                           queueOn ? @"GỘP" : @"ĐƠN", [parts componentsJoinedByString:@" | "]];
+        NSString *line2 = cards.count > 0
+            ? [NSString stringWithFormat:@" Đơn trên màn (%lu): %@", (unsigned long)cards.count, [summary componentsJoinedByString:@" | "]]
+            : @" Đơn trên màn (0): Chưa thấy thẻ đơn";
         NSString *line3 = [NSString stringWithFormat:@" Cảnh báo:%@ | Giữ 2 ngón 3s mở menu",
                            [self->_cfg[@"alert_on_new_order"] boolValue] ? @"ON" : @"OFF"];
 
         self->_hudLabel.text = [NSString stringWithFormat:@"%@\n%@\n%@", line1, line2, line3];
         [win bringSubviewToFront:self->_hudLabel];
-
-        [self syncOrderBadgesOnWindow:win
-                         sortedOrders:sorted
-                              queueOn:queueOn
-                             delaySec:delaySec
-                                  now:now];
     });
 }
 
@@ -382,7 +425,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                                                                 message:msg
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
 
-    [sub addAction:[UIAlertAction actionWithTitle:(queueOn ? @"Tắt Hàng đợi gộp #01/#02" : @"Bật Hàng đợi gộp #01/#02")
+    [sub addAction:[UIAlertAction actionWithTitle:(queueOn ? @"Tắt Hàng đợi #01/#02" : @"Bật Hàng đợi #01/#02")
                                             style:UIAlertActionStyleDefault
                                           handler:^(__unused UIAlertAction *action) {
         self->_cfg[@"queue_enabled"] = @(!queueOn);
@@ -396,10 +439,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [self saveConfig];
     }]];
 
-    [sub addAction:[UIAlertAction actionWithTitle:@"Reset lại mốc test đơn mẫu"
+    [sub addAction:[UIAlertAction actionWithTitle:@"Reset mốc đếm các đơn hiện tại"
                                             style:UIAlertActionStyleDefault
                                           handler:^(__unused UIAlertAction *action) {
-        self->_simBaseTs = [[NSDate date] timeIntervalSince1970];
+        [self->_firstSeenTsByOrder removeAllObjects];
         [self refreshHud];
     }]];
 
