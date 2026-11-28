@@ -5,13 +5,12 @@
 @property (nonatomic, strong) NSMutableDictionary *cfg;
 @property (nonatomic, copy) NSString *cfgPath;
 @property (nonatomic, copy) NSString *treeDumpPath;
-@property (nonatomic, strong) UILabel *hudLabel;
-@property (nonatomic, strong) NSTimer *hudTimer;
+@property (nonatomic, strong) NSTimer *syncTimer;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *firstSeenTsByOrder;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *originalAccByPtr;
 - (void)attachToWindows;
 - (void)handleLongPress:(UILongPressGestureRecognizer *)gr;
-- (void)refreshHud;
+- (void)syncOrderList;
 @end
 
 static SpingMenuController *sharedMenuController(void) {
@@ -45,12 +44,12 @@ static SpingMenuController *sharedMenuController(void) {
                                                      name:UIWindowDidBecomeKeyNotification
                                                    object:nil];
 
-        _hudTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
-                                                   target:self
-                                                 selector:@selector(refreshHud)
-                                                 userInfo:nil
-                                                  repeats:YES];
-        [[NSRunLoop mainRunLoop] addTimer:_hudTimer forMode:NSRunLoopCommonModes];
+        _syncTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                    target:self
+                                                  selector:@selector(syncOrderList)
+                                                  userInfo:nil
+                                                   repeats:YES];
+        [[NSRunLoop mainRunLoop] addTimer:_syncTimer forMode:NSRunLoopCommonModes];
     }
     return self;
 }
@@ -82,7 +81,7 @@ static SpingMenuController *sharedMenuController(void) {
                                                   options:NSJSONWritingPrettyPrinted
                                                     error:nil];
     [data writeToFile:_cfgPath atomically:YES];
-    [self refreshHud];
+    [self syncOrderList];
 }
 
 - (UIWindow *)primaryWindow {
@@ -103,27 +102,6 @@ static SpingMenuController *sharedMenuController(void) {
 #pragma clang diagnostic pop
 }
 
-- (void)ensureHudOnWindow:(UIWindow *)win {
-    if (!win) return;
-    if (!_hudLabel) {
-        CGFloat w = MAX(280.0, CGRectGetWidth(win.bounds) - 24.0);
-        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 96, w, 46)];
-        lbl.numberOfLines = 2;
-        lbl.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightMedium];
-        lbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.95];
-        lbl.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.84];
-        lbl.layer.cornerRadius = 8.0;
-        lbl.layer.masksToBounds = YES;
-        lbl.userInteractionEnabled = NO;
-        _hudLabel = lbl;
-    }
-    if (_hudLabel.superview != win) {
-        [_hudLabel removeFromSuperview];
-        [win addSubview:_hudLabel];
-    }
-    [win bringSubviewToFront:_hudLabel];
-}
-
 - (NSString *)ptrKeyForView:(UIView *)v {
     return [NSString stringWithFormat:@"%p", v];
 }
@@ -134,14 +112,11 @@ static SpingMenuController *sharedMenuController(void) {
     NSRange tagRange = [cur rangeOfString:@"#\\d+(?:\\s*\\[[^\\]]+\\])?$" options:NSRegularExpressionSearch];
     NSString *cleanCur = tagRange.location != NSNotFound ? [cur substringToIndex:tagRange.location] : cur;
 
-    NSString *stored = _originalAccByPtr[key];
-    if (!stored || ![cleanCur containsString:@"#OD"]) {
-        if ([cleanCur containsString:@"#OD"]) {
-            _originalAccByPtr[key] = cleanCur;
-            return cleanCur;
-        }
+    if ([cleanCur containsString:@"#OD"]) {
+        _originalAccByPtr[key] = cleanCur;
+        return cleanCur;
     }
-    return stored ?: cleanCur;
+    return _originalAccByPtr[key] ?: cleanCur;
 }
 
 - (NSString *)extractOrderCodeFromText:(NSString *)text {
@@ -153,20 +128,24 @@ static SpingMenuController *sharedMenuController(void) {
     return nil;
 }
 
+- (BOOL)isInOrderListViewport:(CGRect)r winBounds:(CGRect)winBounds {
+    return CGRectIntersectsRect(r, winBounds) &&
+           r.origin.x >= 0.0 &&
+           CGRectGetMaxX(r) <= CGRectGetWidth(winBounds) &&
+           r.origin.y >= 120.0 &&
+           CGRectGetMaxY(r) <= CGRectGetHeight(winBounds) - 85.0 &&
+           !CGRectIsEmpty(r) &&
+           r.size.height <= 45.0;
+}
+
 - (void)collectOrderCodeViewsIn:(UIView *)view
                        inWindow:(UIWindow *)win
                           depth:(NSInteger)depth
                            into:(NSMutableArray<NSDictionary *> *)outItems {
-    if (!view || view.hidden || view.alpha <= 0.01 || depth > 45 || view == _hudLabel) return;
+    if (!view || view.hidden || view.alpha <= 0.01 || depth > 45) return;
 
     CGRect r = [view convertRect:view.bounds toView:win];
-    BOOL inViewport = CGRectIntersectsRect(r, win.bounds) &&
-                      r.origin.x >= 0.0 &&
-                      CGRectGetMaxX(r) <= CGRectGetWidth(win.bounds) &&
-                      r.origin.y >= 120.0 &&
-                      CGRectGetMaxY(r) <= CGRectGetHeight(win.bounds) - 85.0;
-
-    if (inViewport && !CGRectIsEmpty(r) && r.size.height <= 45.0) {
+    if ([self isInOrderListViewport:r winBounds:win.bounds]) {
         NSString *baseAcc = [self baseLabelForView:view];
         NSString *code = [self extractOrderCodeFromText:baseAcc];
         if (code) {
@@ -184,21 +163,35 @@ static SpingMenuController *sharedMenuController(void) {
     }
 }
 
-- (void)refreshHud {
+- (void)restoreAllBaseLabelsIn:(UIView *)view depth:(NSInteger)depth {
+    if (!view || depth > 45) return;
+    NSString *key = [self ptrKeyForView:view];
+    NSString *orig = _originalAccByPtr[key];
+    if (orig.length > 0 && ![view.accessibilityLabel isEqualToString:orig]) {
+        view.accessibilityLabel = orig;
+    }
+    for (UIView *sub in view.subviews) {
+        [self restoreAllBaseLabelsIn:sub depth:depth + 1];
+    }
+}
+
+- (void)syncOrderList {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *win = [self primaryWindow];
-        [self ensureHudOnWindow:win];
-        if (!self->_hudLabel || !win) return;
+        if (!win) return;
 
-        BOOL lockOn = [self->_cfg[@"write_lock"] boolValue];
         BOOL queueOn = [self->_cfg[@"queue_enabled"] boolValue];
         BOOL showCd = [self->_cfg[@"show_cd_in_code"] boolValue];
         double delaySec = [self->_cfg[@"accept_delay_sec"] doubleValue];
-        double swipeTh = [self->_cfg[@"swipe_threshold"] doubleValue];
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
 
         NSMutableArray<NSDictionary *> *rawItems = [NSMutableArray array];
         [self collectOrderCodeViewsIn:win inWindow:win depth:0 into:rawItems];
+
+        if (rawItems.count == 0) {
+            [self restoreAllBaseLabelsIn:win depth:0];
+            return;
+        }
 
         NSMutableArray<NSDictionary *> *uniqueOrders = [NSMutableArray array];
         NSMutableSet<NSString *> *seenCodes = [NSMutableSet set];
@@ -237,7 +230,6 @@ static SpingMenuController *sharedMenuController(void) {
             rankByCode[uniqueOrders[i][@"code"]] = @(i + 1);
         }
 
-        NSMutableArray<NSString *> *hudSummary = [NSMutableArray array];
         for (NSDictionary *item in rawItems) {
             UIView *v = item[@"view"];
             NSString *baseAcc = item[@"baseAcc"];
@@ -256,24 +248,6 @@ static SpingMenuController *sharedMenuController(void) {
                 v.accessibilityLabel = baseAcc;
             }
         }
-
-        for (NSInteger i = 0; i < (NSInteger)uniqueOrders.count; i++) {
-            NSDictionary *entry = uniqueOrders[i];
-            NSString *code = entry[@"code"];
-            double seenTs = [entry[@"firstSeen"] doubleValue];
-            double rem = MAX(0.0, delaySec - (now - seenTs));
-            NSString *cd = rem <= 0.0 ? @"READY" : [NSString stringWithFormat:@"%.1fs", rem];
-            [hudSummary addObject:[NSString stringWithFormat:@"%@#%ld [%@]", code, (long)(i + 1), cd]];
-        }
-
-        NSString *l1 = [NSString stringWithFormat:@" LOCK:%@ | Đếm:%.1fs | Vuốt:%.2f | BUSY/FREE:OK",
-                        lockOn ? @"ON" : @"OFF", delaySec, swipeTh];
-        NSString *l2 = hudSummary.count > 0
-            ? [NSString stringWithFormat:@" Hàng đợi: %@", [hudSummary componentsJoinedByString:@" | "]]
-            : @" Hàng đợi: Trống (chỉ hiện ở danh sách đơn)";
-
-        self->_hudLabel.text = [NSString stringWithFormat:@"%@\n%@", l1, l2];
-        [win bringSubviewToFront:self->_hudLabel];
     });
 }
 
@@ -281,7 +255,7 @@ static SpingMenuController *sharedMenuController(void) {
                     inWindow:(UIWindow *)win
                        depth:(NSInteger)depth
                         into:(NSMutableArray<NSDictionary *> *)outNodes {
-    if (!view || view == _hudLabel || depth > 45) return;
+    if (!view || depth > 45) return;
 
     CGRect r = [view convertRect:view.bounds toView:win];
     NSString *txt = [view isKindOfClass:[UILabel class]] ? (((UILabel *)view).text ?: @"") : @"";
@@ -386,7 +360,7 @@ static SpingMenuController *sharedMenuController(void) {
                 [win addGestureRecognizer:lp];
             }
         }
-        [self refreshHud];
+        [self syncOrderList];
     });
 }
 
@@ -441,7 +415,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                                             style:UIAlertActionStyleDefault
                                           handler:^(__unused UIAlertAction *action) {
         [self->_firstSeenTsByOrder removeAllObjects];
-        [self refreshHud];
+        [self syncOrderList];
     }]];
 
     [sub addAction:[UIAlertAction actionWithTitle:@"Xuất & Chia sẻ cây view (.json)"
