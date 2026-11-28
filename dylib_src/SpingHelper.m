@@ -106,12 +106,15 @@ static SpingMenuController *sharedMenuController(void) {
     return [NSString stringWithFormat:@"%p", v];
 }
 
+- (NSString *)stripQueueSuffix:(NSString *)label {
+    if (!label.length) return @"";
+    NSRange r = [label rangeOfString:@"#\\d+(?:\\s*\\[[^\\]]+\\])?$" options:NSRegularExpressionSearch];
+    return r.location != NSNotFound ? [label substringToIndex:r.location] : label;
+}
+
 - (NSString *)baseLabelForView:(UIView *)v {
     NSString *key = [self ptrKeyForView:v];
-    NSString *cur = v.accessibilityLabel ?: @"";
-    NSRange tagRange = [cur rangeOfString:@"#\\d+(?:\\s*\\[[^\\]]+\\])?$" options:NSRegularExpressionSearch];
-    NSString *cleanCur = tagRange.location != NSNotFound ? [cur substringToIndex:tagRange.location] : cur;
-
+    NSString *cleanCur = [self stripQueueSuffix:(v.accessibilityLabel ?: @"")];
     if ([cleanCur containsString:@"#OD"]) {
         _originalAccByPtr[key] = cleanCur;
         return cleanCur;
@@ -129,12 +132,12 @@ static SpingMenuController *sharedMenuController(void) {
 }
 
 - (BOOL)isInOrderListViewport:(CGRect)r winBounds:(CGRect)winBounds {
-    return CGRectIntersectsRect(r, winBounds) &&
+    return !CGRectIsEmpty(r) &&
+           CGRectIntersectsRect(r, winBounds) &&
            r.origin.x >= 0.0 &&
            CGRectGetMaxX(r) <= CGRectGetWidth(winBounds) &&
            r.origin.y >= 120.0 &&
            CGRectGetMaxY(r) <= CGRectGetHeight(winBounds) - 85.0 &&
-           !CGRectIsEmpty(r) &&
            r.size.height <= 45.0;
 }
 
@@ -239,13 +242,15 @@ static SpingMenuController *sharedMenuController(void) {
             double rem = MAX(0.0, delaySec - (now - seenTs));
             NSString *cd = rem <= 0.0 ? @"READY" : [NSString stringWithFormat:@"%.1fs", rem];
 
+            NSString *nextLabel = baseAcc;
             if (queueOn && rank > 0) {
                 NSString *suffix = showCd
                     ? [NSString stringWithFormat:@"#%ld [%@]", (long)rank, cd]
                     : [NSString stringWithFormat:@"#%ld", (long)rank];
-                v.accessibilityLabel = [NSString stringWithFormat:@"%@%@", baseAcc, suffix];
-            } else {
-                v.accessibilityLabel = baseAcc;
+                nextLabel = [NSString stringWithFormat:@"%@%@", baseAcc, suffix];
+            }
+            if (![v.accessibilityLabel isEqualToString:nextLabel]) {
+                v.accessibilityLabel = nextLabel;
             }
         }
     });
